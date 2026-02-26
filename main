@@ -1,0 +1,470 @@
+import tkinter as tk
+from PIL import Image, ImageTk, ImageDraw
+import math
+import random
+
+class MapViewer:
+    def __init__(self, master):
+        self.master = master
+        self.master.title("Empire Strategy")
+
+        # --- KONFIGURACJA MAPY I ZOOMU ---
+        self.zoom_level = 1.0
+        self.offset_x = 0
+        self.offset_y = 0
+        self.image_path = "map.jpg"
+        try:
+            self.base_image = Image.open(self.image_path)
+        except:
+            self.base_image = Image.new("RGB", (1200, 800), (20, 20, 20))
+        
+        self.image = self.base_image.copy()
+        self.photo = ImageTk.PhotoImage(self.image)
+
+        # --- DEFINICJE JEDNOSTEK ---
+        self.unit_types = {
+            "Pikemens": {"cena": 20, "sila": 1.0},
+            "Machetes": {"cena": 35, "sila": 1.8},
+            "Knights": {"cena": 80, "sila": 4.5},
+            "Cavalry": {"cena": 150, "sila": 9.0}
+        }
+
+        # --- KONFIGURACJA KRAJÓW ---
+        self.countries = ["Qing", "British India", "Russian Empire", "Japan"]
+        self.gold = {c: 2500 for c in self.countries}
+        self.mines = {c: 0 for c in self.countries}
+        self.active_expeditions = []
+        
+        # System Relacji: self.relations[kraj_a][kraj_b]
+        self.relations = {c: {other: 0 for other in self.countries} for c in self.countries}
+        
+        self.army_inventory = {
+            "Qing": {"Pikemens": 450, "Machetes": 20, "Knights": 5, "Cavalry": 0},
+            "British India": {"Pikemens": 180, "Machetes": 120, "Knights": 10, "Cavalry": 2},
+            "Russian Empire": {"Pikemens": 220, "Machetes": 50, "Knights": 35, "Cavalry": 5},
+            "Japan": {"Pikemens": 60, "Machetes": 40, "Knights": 25, "Cavalry": 15}
+        }
+
+        self.ai_growth_profile = {
+            "Qing": {"Pikemens": 25, "Machetes": 2},
+            "British India": {"Pikemens": 10, "Machetes": 15},
+            "Russian Empire": {"Pikemens": 12, "Knights": 4},
+            "Japan": {"Knights": 3, "Cavalry": 2}
+        }
+
+        self.gold_income_data = {"Qing": 140, "British India": 160, "Russian Empire": 150, "Japan": 130}
+        self.loyalty = {c: 100 for c in self.countries}
+        
+        self.regions = {
+            "Qing": (350, 450, 700, 600), "British India": (300, 570, 430, 690),
+            "Russian Empire": (50, 100, 1100, 300), "Japan": (800, 400, 888, 570)
+        }
+        self.region_centers = {
+            "Qing": (525, 525), "British India": (365, 630), "Russian Empire": (575, 200), "Japan": (844, 485)
+        }
+        
+        self.owner = {c: c for c in self.countries}
+        self.selected_country = None 
+
+        self.overlay_id = None
+        self.bg_image_id = None
+        self.ui_elements = [] 
+        self.armies = []          
+        self.spies = []            
+        self.army_markers = []    
+        self.spy_markers = []     
+
+        self.setup_canvas()
+        self.show_start_screen()
+        
+        self.update_armies()
+        self.update_spies()
+        self.update_expeditions_timer()
+        self.ai_mobilization_cycle()
+        self.world_event_cycle() # Nowy cykl decyzyjny świata
+
+    def setup_canvas(self):
+        self.canvas = tk.Canvas(self.master, width=1200, height=800, bg="black", highlightthickness=0)
+        self.canvas.pack(side=tk.LEFT)
+        self.bg_image_id = self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
+        self.canvas.create_rectangle(0, 0, 4000, 4000, fill="", outline="", tags="click_layer")
+        self.canvas.tag_bind("click_layer", "<Button-1>", self.on_map_click)
+        
+        self.master.bind("<MouseWheel>", self.handle_zoom)
+        self.master.bind("<Button-4>", self.handle_zoom)
+        self.master.bind("<Button-5>", self.handle_zoom)
+
+    def handle_zoom(self, event):
+        old_zoom = self.zoom_level
+        if event.num == 4 or event.delta > 0:
+            self.zoom_level = min(4.0, self.zoom_level + 0.1)
+        elif event.num == 5 or event.delta < 0:
+            self.zoom_level = max(0.5, self.zoom_level - 0.1)
+        
+        if old_zoom != self.zoom_level:
+            cursor_x = self.canvas.winfo_pointerx() - self.canvas.winfo_rootx()
+            cursor_y = self.canvas.winfo_pointery() - self.canvas.winfo_rooty()
+            ratio = self.zoom_level / old_zoom
+            self.offset_x = cursor_x - (cursor_x - self.offset_x) * ratio
+            self.offset_y = cursor_y - (cursor_y - self.offset_y) * ratio
+            self.refresh_map_visuals()
+
+    def show_start_screen(self):
+        self.start_frame = tk.Frame(self.master, bg="#2c3e50", bd=10, relief=tk.RIDGE)
+        self.start_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
+        tk.Label(self.start_frame, text="WYBIERZ SWOJE IMPERIUM", font=("Helvetica", 20, "bold"), bg="#2c3e50", fg="#f1c40f").pack(pady=20, padx=40)
+        for country in self.countries:
+            btn = tk.Button(self.start_frame, text=f"{country.upper()}", width=30, font=("Arial", 11, "bold"), command=lambda c=country: self.initialize_game(c))
+            btn.pack(pady=8)
+
+    def initialize_game(self, country):
+        self.selected_country = country
+        self.start_frame.destroy()
+        
+        self.info_panel = tk.Frame(self.master, bg="#1a1a1a", bd=3, relief=tk.RAISED)
+        self.info_panel.place(x=20, y=20)
+        
+        self.gold_label = tk.Label(self.info_panel, text="", font=("Courier", 14, "bold"), bg="#1a1a1a", fg="#f1c40f")
+        self.gold_label.pack(anchor=tk.W, padx=15, pady=5)
+        
+        tk.Label(self.info_panel, text="TWOJA ARMIA:", font=("Courier", 10, "bold"), bg="#1a1a1a", fg="white").pack(anchor=tk.W, padx=15)
+        self.army_stats_label = tk.Label(self.info_panel, text="", font=("Courier", 9), bg="#1a1a1a", fg="#bdc3c7", justify=tk.LEFT)
+        self.army_stats_label.pack(anchor=tk.W, padx=15, pady=5)
+
+        tk.Button(self.info_panel, text="REKRUTACJA", bg="#27ae60", fg="white", font=("Arial", 9, "bold"), command=self.open_barracks).pack(fill=tk.X, padx=10, pady=2)
+        tk.Button(self.info_panel, text="SKARBIEC", bg="#2980b9", fg="white", font=("Arial", 9, "bold"), command=self.open_economy_menu).pack(fill=tk.X, padx=10, pady=5)
+
+        self.side_panel = tk.Frame(self.master, bg="#2c3e50", width=300, height=800, bd=2, relief=tk.SUNKEN)
+        self.side_panel.pack(side=tk.RIGHT, fill=tk.Y)
+        self.side_panel.pack_propagate(False)
+
+        self.refresh_map_visuals()
+        self.run_economy_cycle()
+        self.loyalty_cycle()
+
+    def clear_side_panel(self):
+        for widget in self.side_panel.winfo_children():
+            widget.destroy()
+
+    def ai_mobilization_cycle(self):
+        for country in self.countries:
+            if self.owner[country] == country and country != self.selected_country:
+                growth = self.ai_growth_profile[country]
+                for unit, amount in growth.items():
+                    self.army_inventory[country][unit] += amount
+        self.master.after(10000, self.ai_mobilization_cycle)
+
+    def world_event_cycle(self):
+        """Szansa 30% co 10s na atak dowolnego państwa AI na dowolny cel (niebędący sojusznikiem)."""
+        if self.selected_country and random.random() < 0.30:
+            aggressor = random.choice(self.countries)
+            # Tylko państwa, które wciąż istnieją jako niezależne
+            if self.owner[aggressor] == aggressor:
+                potential_targets = [c for c in self.countries if c != aggressor and self.relations[aggressor][c] < 60]
+                if potential_targets:
+                    target = random.choice(potential_targets)
+                    
+                    # Sprawdzamy czy aggressor ma siłę do ataku
+                    agg_inv = self.army_inventory[aggressor]
+                    agg_pwr = sum(agg_inv[u] * self.unit_types[u]["sila"] for u in self.unit_types)
+                    
+                    if agg_pwr > 100: # Musi mieć minimalną armię
+                        atk_units = {u: int(count * 0.6) for u, count in agg_inv.items()}
+                        pwr = sum(atk_units[u] * self.unit_types[u]["sila"] for u in self.unit_types)
+                        
+                        for u in atk_units: self.army_inventory[aggressor][u] -= atk_units[u]
+                        
+                        is_target_player = (self.owner[target] == self.selected_country)
+                        msg = f"WOJNA! {aggressor.upper()} atakuje {target.upper()}!"
+                        self.show_banner(msg)
+                        
+                        self.start_march(aggressor, target, atk_units, pwr, is_ai=True, target_is_player=is_target_player)
+
+        self.master.after(10000, self.world_event_cycle)
+
+    def open_economy_menu(self):
+        self.clear_side_panel()
+        tk.Label(self.side_panel, text="SKARBIEC", font=("Arial", 16, "bold"), bg="#2c3e50", fg="white").pack(pady=20)
+        f_mine = tk.Frame(self.side_panel, bg="#34495e", pady=10); f_mine.pack(fill=tk.X, padx=10, pady=5)
+        self.mine_count_lbl = tk.Label(f_mine, text=f"Kopalnie: {self.mines[self.selected_country]}", bg="#34495e", fg="white")
+        self.mine_count_lbl.pack(pady=5)
+        tk.Button(f_mine, text="BUDUJ KOPALNIĘ (400g)", command=self.buy_mine, bg="#e67e22", fg="white").pack(pady=5)
+        f_exp = tk.Frame(self.side_panel, bg="#34495e", pady=10); f_exp.pack(fill=tk.X, padx=10, pady=5)
+        tk.Label(f_exp, text="WYPRAWA (4000g)", bg="#34495e", fg="white").pack(pady=5)
+        tk.Button(f_exp, text="WYŚLIJ EKSPEDYCJĘ", command=self.start_expedition, bg="#9b59b6", fg="white").pack(pady=5)
+        self.exp_status_area = tk.Label(self.side_panel, text="", bg="#2c3e50", fg="#f1c40f", font=("Courier", 10))
+        self.exp_status_area.pack(pady=20)
+        tk.Button(self.side_panel, text="ZAMKNIJ", command=self.clear_side_panel).pack(side=tk.BOTTOM, pady=20)
+        self.refresh_econ_window_ui()
+
+    def buy_mine(self):
+        if self.gold[self.selected_country] >= 400:
+            self.gold[self.selected_country] -= 400
+            self.mines[self.selected_country] += 1
+            self.refresh_econ_window_ui()
+        else: self.show_banner("BRAK ZŁOTA!")
+
+    def start_expedition(self):
+        if self.gold[self.selected_country] >= 4000:
+            self.gold[self.selected_country] -= 4000
+            self.active_expeditions.append({'owner': self.selected_country, 'timer': 50, 'reward': 6000})
+            self.refresh_econ_window_ui()
+        else: self.show_banner("BRAK FUNDUSZY!")
+
+    def refresh_econ_window_ui(self):
+        if hasattr(self, 'mine_count_lbl') and self.mine_count_lbl.winfo_exists():
+            self.mine_count_lbl.config(text=f"Kopalnie: {self.mines[self.selected_country]}")
+            active = [e for e in self.active_expeditions if e['owner'] == self.selected_country]
+            txt = "Wyprawy: " + (", ".join([f"{e['timer']}s" for e in active]) if active else "Brak")
+            self.exp_status_area.config(text=txt)
+
+    def update_expeditions_timer(self):
+        to_remove = []
+        for i, exp in enumerate(self.active_expeditions):
+            exp['timer'] -= 1
+            if exp['timer'] <= 0:
+                self.gold[exp['owner']] += exp['reward']
+                if exp['owner'] == self.selected_country:
+                    self.show_banner(f"POWRÓT WYPRAWY! +{exp['reward']}g")
+                to_remove.append(i)
+        for i in reversed(to_remove): self.active_expeditions.pop(i)
+        self.refresh_econ_window_ui()
+        self.master.after(1000, self.update_expeditions_timer)
+
+    def open_barracks(self):
+        self.clear_side_panel()
+        tk.Label(self.side_panel, text="KOSZARY", font=("Arial", 16, "bold"), bg="#2c3e50", fg="white").pack(pady=20)
+        for unit, data in self.unit_types.items():
+            f = tk.Frame(self.side_panel, bg="#34495e", pady=5); f.pack(fill=tk.X, padx=10, pady=2)
+            tk.Label(f, text=f"{unit}\n{data['cena']}g", bg="#34495e", fg="white", font=("Arial", 9)).pack(side=tk.LEFT, padx=5)
+            tk.Button(f, text="+10", command=lambda u=unit: self.buy_units(u, 10), width=4).pack(side=tk.RIGHT, padx=2)
+            tk.Button(f, text="+50", command=lambda u=unit: self.buy_units(u, 50), width=4).pack(side=tk.RIGHT, padx=2)
+        tk.Button(self.side_panel, text="ZAMKNIJ", command=self.clear_side_panel).pack(side=tk.BOTTOM, pady=20)
+
+    def buy_units(self, unit, amount):
+        cost = self.unit_types[unit]["cena"] * amount
+        if self.gold[self.selected_country] >= cost:
+            self.gold[self.selected_country] -= cost
+            self.army_inventory[self.selected_country][unit] += amount
+            self.update_army_ui()
+        else: self.show_banner("ZA MAŁO ZŁOTA!")
+
+    def update_army_ui(self):
+        inv = self.army_inventory[self.selected_country]
+        txt = "\n".join([f"{u}: {inv[u]}" for u in self.unit_types])
+        self.army_stats_label.config(text=txt)
+
+    def attack_dialog(self, target):
+        self.clear_side_panel()
+        tk.Label(self.side_panel, text=f"INWAZJA: {target.upper()}", font=("Arial", 14, "bold"), bg="#2c3e50", fg="#e74c3c").pack(pady=20)
+        entries = {}
+        for unit in self.unit_types:
+            f = tk.Frame(self.side_panel, bg="#34495e", pady=5); f.pack(fill=tk.X, padx=10, pady=2)
+            tk.Label(f, text=f"{unit} ({self.army_inventory[self.selected_country][unit]}):", bg="#34495e", fg="white", font=("Arial", 9)).pack(side=tk.LEFT, padx=5)
+            e = tk.Entry(f, width=8); e.pack(side=tk.RIGHT, padx=5); e.insert(0, "0"); entries[unit] = e
+        def go():
+            atk_units, pwr = {}, 0
+            for u, ent in entries.items():
+                try:
+                    n = min(int(ent.get()), self.army_inventory[self.selected_country][u])
+                    if n > 0:
+                        atk_units[u] = n; self.army_inventory[self.selected_country][u] -= n
+                        pwr += n * self.unit_types[u]["sila"]
+                except: pass
+            if pwr > 0:
+                # Pogorszenie relacji za atak
+                actual_owner = self.owner[target]
+                if actual_owner in self.relations[self.selected_country]:
+                    self.relations[self.selected_country][actual_owner] -= 50
+                    self.relations[actual_owner][self.selected_country] -= 50
+                
+                self.start_march(self.selected_country, target, atk_units, pwr)
+                self.update_army_ui(); self.clear_side_panel()
+            else: self.show_banner("WYBIERZ WOJSKO!")
+        tk.Button(self.side_panel, text="ROZPOCZNIJ ATAK", bg="red", fg="white", font=("Arial", 12, "bold"), command=go).pack(pady=30)
+        tk.Button(self.side_panel, text="ANULUJ", command=self.clear_side_panel).pack(side=tk.BOTTOM, pady=10)
+
+    def refresh_map_visuals(self):
+        new_w, new_h = int(self.base_image.width * self.zoom_level), int(self.base_image.height * self.zoom_level)
+        resized_bg = self.base_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        self.photo = ImageTk.PhotoImage(resized_bg)
+        self.canvas.itemconfig(self.bg_image_id, image=self.photo)
+        self.canvas.coords(self.bg_image_id, self.offset_x, self.offset_y)
+
+        if self.overlay_id: self.canvas.delete(self.overlay_id)
+        overlay_img = Image.new("RGBA", (new_w, new_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay_img)
+        
+        for name, current_owner in self.owner.items():
+            x1, y1, x2, y2 = [int(v * self.zoom_level) for v in self.regions[name]]
+            color = (46, 204, 113, 110) if current_owner == self.selected_country else (231, 76, 60, 110)
+            draw.rectangle([x1, y1, x2, y2], fill=color, outline=(255,255,255,150), width=int(3 * self.zoom_level))
+            
+            if current_owner == self.selected_country:
+                bar_w = (x2 - x1) * (self.loyalty[name] / 100.0)
+                draw.rectangle([x1, y2-int(8*self.zoom_level), x1+bar_w, y2], fill=(255, 215, 0, 255))
+        
+        self.overlay_photo = ImageTk.PhotoImage(overlay_img)
+        self.overlay_id = self.canvas.create_image(self.offset_x, self.offset_y, anchor=tk.NW, image=self.overlay_photo)
+        self.canvas.tag_lower(self.overlay_id, "click_layer")
+
+    def run_economy_cycle(self):
+        inc = sum([int(self.gold_income_data[n] * (self.loyalty[n]/100.0)) for n, o in self.owner.items() if o == self.selected_country])
+        inc += self.mines[self.selected_country]
+        self.gold[self.selected_country] += inc
+        if hasattr(self, 'gold_label'):
+            self.gold_label.config(text=f"SKARBIEC: {self.gold[self.selected_country]}g (+{inc}/s)")
+        self.update_army_ui(); self.master.after(1000, self.run_economy_cycle)
+
+    def loyalty_cycle(self):
+        for name in self.countries:
+            if self.owner[name] == self.selected_country and name != self.selected_country:
+                self.loyalty[name] -= random.randint(1, 4)
+                if self.loyalty[name] <= 0:
+                    self.loyalty[name] = 50; self.owner[name] = name 
+                    self.army_inventory[name]["Pikinierzy"] = 150
+                    self.refresh_map_visuals()
+        self.master.after(3000, self.loyalty_cycle)
+
+    def on_map_click(self, event):
+        if not self.selected_country: return
+        vx = (event.x - self.offset_x) / self.zoom_level
+        vy = (event.y - self.offset_y) / self.zoom_level
+        target = next((n for n, r in self.regions.items() if r[0]<=vx<=r[2] and r[1]<=vy<=r[3]), None)
+        if target: self.open_action_menu(target)
+
+    def open_action_menu(self, target):
+        self.clear_side_panel()
+        actual_owner = self.owner[target]
+        rel = self.relations[self.selected_country].get(actual_owner, 0)
+        status = "SOJUSZ" if rel >= 60 else "NEUTRALNE" if rel >= 0 else "WROGIE"
+        
+        tk.Label(self.side_panel, text=f"REGION: {target.upper()}", font=("Arial", 14, "bold"), bg="#34495e", fg="white").pack(pady=10, fill=tk.X)
+        tk.Label(self.side_panel, text=f"Właściciel: {actual_owner}", bg="#2c3e50", fg="#bdc3c7").pack()
+        tk.Label(self.side_panel, text=f"Relacje: {rel} ({status})", bg="#2c3e50", fg="#f1c40f").pack(pady=5)
+
+        if actual_owner != self.selected_country:
+            if rel < 60:
+                tk.Button(self.side_panel, text="ATAKUJ", bg="#c0392b", fg="white", font=("Arial", 11, "bold"), command=lambda: self.attack_dialog(target)).pack(pady=5, padx=20, fill=tk.X)
+            tk.Button(self.side_panel, text="DAR DYPLOMATYCZNY (300g)", bg="#27ae60", fg="white", command=lambda: self.send_gift(actual_owner)).pack(pady=5, padx=20, fill=tk.X)
+            tk.Button(self.side_panel, text="SZPIEGUJ (150g)", bg="#7f8c8d", fg="white", command=lambda: self.send_spy(target)).pack(pady=5, padx=20, fill=tk.X)
+        else:
+            if target != self.selected_country:
+                tk.Label(self.side_panel, text=f"Lojalność: {self.loyalty[target]}%", bg="#2c3e50", fg="white").pack(pady=5)
+                tk.Button(self.side_panel, text="FESTIWAL (300g)", bg="#f1c40f", command=lambda: self.boost_loyalty(target)).pack(pady=10, padx=20, fill=tk.X)
+        tk.Button(self.side_panel, text="ANULUJ", command=self.clear_side_panel).pack(side=tk.BOTTOM, pady=20)
+
+    def send_gift(self, country):
+        if self.gold[self.selected_country] >= 300:
+            self.gold[self.selected_country] -= 300
+            self.relations[self.selected_country][country] = min(100, self.relations[self.selected_country][country] + 25)
+            self.relations[country][self.selected_country] = self.relations[self.selected_country][country]
+            self.show_banner(f"Poprawiono relacje z {country}!")
+            self.clear_side_panel()
+        else: self.show_banner("BRAK ZŁOTA!")
+
+    def start_march(self, s, t, units, pwr, is_ai=False, target_is_player=False):
+        start, end = self.region_centers[s], self.region_centers[t]
+        dist = math.hypot(end[0]-start[0], end[1]-start[1])
+        color = "orange" if is_ai else "red"
+        self.armies.append({
+            'start':start,'end':end,'prog':0,'dist':dist,'units':units,'power':pwr,
+            'dir':'to','target':t, 'is_ai': is_ai, 'origin': s, 'target_is_player': target_is_player
+        })
+        self.army_markers.append(self.canvas.create_oval(0,0,0,0,fill=color,outline="white"))
+
+    def resolve_battle(self, pwr, target, attacker_name):
+        e_inv = self.army_inventory[target]
+        e_pwr = sum(e_inv[u] * self.unit_types[u]["sila"] for u in self.unit_types)
+        
+        if (pwr * random.uniform(0.9, 1.3)) > (e_pwr * random.uniform(0.8, 1.1)):
+            old_owner = self.owner[target]
+            self.owner[target] = attacker_name
+            self.loyalty[target] = 35
+            self.army_inventory[target] = {u: 0 for u in self.unit_types}
+            self.refresh_map_visuals()
+            self.show_banner(f"{attacker_name.upper()} podbija {target.upper()}!")
+            return 0.5
+        else:
+            for u in self.unit_types: self.army_inventory[target][u] = int(self.army_inventory[target][u] * 0.7)
+            return 0
+
+    def update_armies(self):
+        to_del = []
+        for i, a in enumerate(self.armies):
+            a['prog'] += 8
+            if i >= len(self.army_markers): continue
+            
+            if a['prog'] >= a['dist']:
+                if a['dir'] == 'to':
+                    # Bitwa
+                    surv = self.resolve_battle(a['power'], a['target'], a['origin'])
+                    if surv > 0:
+                        a['dir'] = 'back'; a['prog'] = 0; a['start'], a['end'] = a['end'], a['start']
+                        for u in a['units']: a['units'][u] = int(a['units'][u] * surv)
+                    else: 
+                        to_del.append(i); self.canvas.delete(self.army_markers[i])
+                else:
+                    # Powrót
+                    dest = a['origin']
+                    for u, c in a['units'].items(): self.army_inventory[dest][u] += c
+                    if dest == self.selected_country: self.update_army_ui()
+                    to_del.append(i); self.canvas.delete(self.army_markers[i])
+            else:
+                r = a['prog'] / a['dist']
+                vx, vy = a['start'][0]+(a['end'][0]-a['start'][0])*r, a['start'][1]+(a['end'][1]-a['start'][1])*r
+                size = 10 * self.zoom_level
+                sx, sy = (vx * self.zoom_level) + self.offset_x, (vy * self.zoom_level) + self.offset_y
+                self.canvas.coords(self.army_markers[i], sx-size, sy-size, sx+size, sy+size)
+        
+        for i in reversed(to_del):
+            if i < len(self.armies): del self.armies[i]
+            if i < len(self.army_markers): del self.army_markers[i]
+        self.master.after(50, self.update_armies)
+
+    def send_spy(self, t):
+        if self.gold[self.selected_country] >= 150:
+            self.gold[self.selected_country] -= 150
+            s, e = self.region_centers[self.selected_country], self.region_centers[t]
+            dist = math.hypot(e[0]-s[0], e[1]-s[1])
+            self.spies.append({'start':s,'end':e,'prog':0,'dist':dist,'dir':'to','target':t})
+            self.spy_markers.append(self.canvas.create_oval(0,0,0,0,fill="white",outline="blue"))
+        else: self.show_banner("BRAK ZŁOTA!")
+
+    def update_spies(self):
+        to_del = []
+        for i, s in enumerate(self.spies):
+            s['prog'] += 15
+            if i >= len(self.spy_markers): continue
+            if s['prog'] >= s['dist']:
+                if s['dir'] == 'to': s['dir']='back'; s['prog']=0; s['start'],s['end']=s['end'],s['start']
+                else:
+                    inv = self.army_inventory[s['target']]
+                    txt = f"WYWIAD: {s['target']} posiada {sum(inv.values())} jedn."
+                    self.show_banner(txt); to_del.append(i); self.canvas.delete(self.spy_markers[i])
+            else:
+                r = s['prog'] / s['dist']
+                vx, vy = s['start'][0]+(s['end'][0]-s['start'][0])*r, s['start'][1]+(s['end'][1]-s['start'][1])*r
+                size = 4 * self.zoom_level
+                sx, sy = (vx * self.zoom_level) + self.offset_x, (vy * self.zoom_level) + self.offset_y
+                self.canvas.coords(self.spy_markers[i], sx-size, sy-size, sx+size, sy+size)
+        
+        for i in reversed(to_del):
+            if i < len(self.spies): del self.spies[i]
+            if i < len(self.spy_markers): del self.spy_markers[i]
+        self.master.after(50, self.update_spies)
+
+    def boost_loyalty(self, t):
+        if self.gold[self.selected_country] >= 300:
+            self.gold[self.selected_country] -= 300
+            self.loyalty[t] = min(100, self.loyalty[t] + 30); self.refresh_map_visuals()
+        else: self.show_banner("BRAK ZŁOTA!")
+
+    def show_banner(self, txt):
+        b = tk.Label(self.master, text=txt, font=("Arial", 11, "bold"), fg="white", bg="#c0392b", bd=2, relief=tk.RAISED)
+        b.place(relx=0.5, rely=0.2, anchor=tk.CENTER)
+        self.master.after(3000, b.destroy)
+
+if __name__ == "__main__":
+    root = tk.Tk(); root.geometry("1500x800")
+    app = MapViewer(root); root.mainloop()
